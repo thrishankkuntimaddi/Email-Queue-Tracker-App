@@ -63,7 +63,11 @@ function BottomNav({ activeTab, onTabChange }) {
 // All action buttons (Import, Export, Backup, Clear All, Sign Out) live in Settings.
 function Header({ sync }) {
   return (
-    <header className="sticky top-0 z-40 bg-zinc-950/95 backdrop-blur-md border-b border-zinc-800">
+    <header
+      className="sticky top-0 z-40 bg-zinc-950/95 backdrop-blur-md border-b border-zinc-800"
+      // Clear the status bar in edge-to-edge layouts (Android app, iOS home-screen PWA); 0 elsewhere
+      style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
+    >
       {/* Accent gradient bar */}
       <div className="h-px w-full bg-gradient-to-r from-indigo-600 via-violet-500 to-indigo-600" />
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3">

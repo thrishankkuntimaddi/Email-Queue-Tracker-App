@@ -5,5 +5,12 @@
   "backgroundColor": "#09090b",
   "android": {
     "backgroundColor": "#09090b"
+  },
+  "plugins": {
+    "SystemBars": {
+      "style": "DARK",
+      "insetsHandling": "native",
+      "initialViewportFitValueHint": "cover"
+    }
   }
 }

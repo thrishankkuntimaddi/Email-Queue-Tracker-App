@@ -167,7 +167,10 @@ jobs:
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           SRC=android/app/build/outputs/apk/release/app-release.apk
-          "$APKSIGNER" verify --print-certs "$SRC" | grep -E "Signer #1 certificate (DN|SHA-256)"
+          # Fails the job if the APK isn't validly signed
+          "$APKSIGNER" verify --print-certs "$SRC" > "$RUNNER_TEMP/certs.txt"
+          # Show which key signed it (compare with the keystore's SHA-256 fingerprint)
+          grep -E "certificate (DN|SHA-256 digest)" "$RUNNER_TEMP/certs.txt" | sort -u
           mkdir -p out
           cp "$SRC" "out/Email-Cooldown_${{ needs.prepare.outputs.version }}_android.apk"
           rm -f "$ANDROID_KEYSTORE_PATH"
