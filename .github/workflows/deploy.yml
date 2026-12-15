@@ -31,7 +31,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # ── 4. Build (inject Firebase secrets from GitHub repository secrets) ─────
+      # ── 4. Unit tests (time parsing, sorting, import/export) ─────────────────
+      - name: Run tests
+        run: npm test
+
+      # ── 5. Build (inject Firebase secrets from GitHub repository secrets) ─────
       - name: Build for production
         run: npm run build
         env:
@@ -43,7 +47,7 @@ jobs:
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
           VITE_FIREBASE_MEASUREMENT_ID: ${{ secrets.VITE_FIREBASE_MEASUREMENT_ID }}
 
-      # ── 5. Deploy dist/ to gh-pages branch ───────────────────────────────────
+      # ── 6. Deploy dist/ to gh-pages branch ───────────────────────────────────
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@v4
         with:

@@ -1,145 +1,126 @@
-import { useState, useEffect } from 'react'
-import { fetchUserData, patchUserData, listenToUserData, stopListening } from '../lib/db.js'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import * as store from '../lib/db.js'
+import { useToast } from '../context/toast.jsx'
 
-// ── useAppData — React façade over the Firestore data layer ───────────────────
+// ── useAppData — React façade over the Firestore data layer ──────────────────
 //
-// Responsibilities:
-//   1. Fetch initial data on mount (fetchUserData)
-//   2. Subscribe for real-time cross-device updates (listenToUserData)
-//   3. Expose action functions that write to Firestore AND optimistically update state
-//   4. Tear down listeners on unmount
+// State comes straight from Firestore listeners. Local writes are reflected
+// by the listeners instantly (Firestore latency compensation), and if the
+// server rejects a write Firestore rolls it back and we surface a toast.
 //
-// State:
-//   emails       — the full email queue array
-//   currentUsing — ID of the email currently being used (null if none)
-//   loading      — true while initial fetch is pending
-//
+// Writes are fired without blocking the UI: offline, a write promise stays
+// pending until connectivity returns, and the UI must stay usable meanwhile.
+
 export function useAppData(uid) {
-  const [emails, setEmails]             = useState([])
-  const [currentUsing, setCurrentUsing] = useState(null)
-  const [loading, setLoading]           = useState(true)
+  const toast = useToast()
+  const [emails, setEmails]           = useState([])
+  const [state, setState]             = useState({ currentUsing: null, currentUsingAt: null })
+  const [events, setEvents]           = useState([])
+  const [loaded, setLoaded]           = useState({ emails: false, state: false })
+  const [sync, setSync]               = useState({ pending: false, fromCache: true })
+  const migrating = useRef(false)
 
+  // ── Listeners ───────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!uid) return
-    let mounted = true
-    // Tracks whether the listener's first snapshot already hydrated state.
-    // Prevents the slower network fetch from clobbering data the listener
-    // already delivered — important on mobile where the cache snapshot fires
-    // before the network round-trip completes.
-    let hydratedByListener = false
 
-    // ── Start the real-time listener IMMEDIATELY (parallel with the fetch) ───
-    // On mobile the IndexedDB cache snapshot fires in <50ms, long before the
-    // network fetch completes. Starting it here (not inside .then()) ensures
-    // data is always surfaced as fast as possible.
-    listenToUserData(uid, (updated) => {
-      if (!mounted) return
-      hydratedByListener = true
-      setEmails(updated.emails        ?? [])
-      setCurrentUsing(updated.currentUsing ?? null)
-      setLoading(false)
-    })
+    const unsubEmails = store.listenEmails(
+      uid,
+      (rows, meta) => {
+        setEmails(rows)
+        setSync({ pending: meta.hasPendingWrites, fromCache: meta.fromCache })
+        setLoaded(l => (l.emails ? l : { ...l, emails: true }))
+      },
+      err => toast.error(`Sync error: ${err.code ?? err.message}`),
+    )
 
-    // ── One-time network fetch as a belt-and-suspenders safety net ───────────
-    // Covers the edge case where the listener's first snapshot is blank
-    // (fresh install, no local IndexedDB doc yet) but the server has data.
-    fetchUserData(uid).then(data => {
-      if (!mounted) return
-      if (data && !hydratedByListener) {
-        setEmails(data.emails        ?? [])
-        setCurrentUsing(data.currentUsing ?? null)
+    const unsubState = store.listenState(uid, (data, meta) => {
+      setState({ currentUsing: data?.currentUsing ?? null, currentUsingAt: data?.currentUsingAt ?? null })
+      setLoaded(l => (l.state ? l : { ...l, state: true }))
+
+      // One-time v1 → v2 migration, only against confirmed server data
+      if (data && Array.isArray(data.emails) && data.schemaVersion !== 2 && !meta.fromCache && !migrating.current) {
+        migrating.current = true
+        store.migrateLegacyIfNeeded(uid)
+          .then(n => { if (n) toast.success(`Upgraded ${n} emails to the new sync format.`) })
+          .catch(e => toast.error(`Could not upgrade your data: ${e.message}`))
+          .finally(() => { migrating.current = false })
       }
-      setLoading(false)
     })
 
-    return () => {
-      mounted = false
-      stopListening()
+    const unsubEvents = store.listenEvents(uid, setEvents)
+
+    return () => { unsubEmails(); unsubState(); unsubEvents() }
+  }, [uid, toast])
+
+  // ── Write helper ────────────────────────────────────────────────────────────
+  const fire = useCallback((promise, label) => {
+    promise.catch(e => {
+      console.error(`[EmailCooldown] ${label}:`, e)
+      toast.error(`${label} failed — ${e.code ?? e.message}. Your change was not saved.`)
+    })
+    return promise
+  }, [toast])
+
+  // ── Actions ─────────────────────────────────────────────────────────────────
+  const useEmail          = id => fire(store.setCurrentUsing(uid, id), 'Select email')
+  const clearCurrentUsing = ()  => fire(store.setCurrentUsing(uid, null), 'Clear selection')
+
+  const confirmUse = (id, until) => {
+    const row = emails.find(e => e.id === id)
+    if (!row) return Promise.resolve()
+    return fire(store.confirmUse(uid, row, until), 'Log cooldown')
+  }
+
+  const setCooldown = (id, until) => fire(store.setCooldown(uid, id, until), 'Update cooldown')
+  const renameEmail = (id, email) => fire(store.renameEmail(uid, id, email), 'Rename')
+
+  const deleteEmail = id => {
+    const row = emails.find(e => e.id === id)
+    if (!row) return
+    const wasUsing = state.currentUsing === id
+    fire(store.removeEmail(uid, id, wasUsing), 'Delete')
+    toast.info(`Removed ${row.email}`, {
+      action: { label: 'Undo', onClick: () => fire(store.putEmails(uid, [row]), 'Undo') },
+      duration: 6000,
+    })
+  }
+
+  const addEmails = rows => fire(store.putEmails(uid, rows), 'Add emails')
+
+  /** mode: 'replace' wipes the queue first; 'append' skips addresses already present. */
+  const importEmails = async (rows, mode = 'replace') => {
+    if (mode === 'append') {
+      const have = new Set(emails.map(e => e.email.toLowerCase()))
+      const maxOrder = emails.reduce((m, e) => Math.max(m, e.order ?? 0), -1)
+      const fresh = rows
+        .filter(r => !have.has(r.email.toLowerCase()))
+        .map((r, i) => ({ ...r, order: maxOrder + 1 + i }))
+      await fire(store.putEmails(uid, fresh), 'Import')
+      return { added: fresh.length, skipped: rows.length - fresh.length }
     }
-  }, [uid])
-
-  // ── Actions ──────────────────────────────────────────────────────────────────
-
-  /** Replace entire email queue (bulk import / JSON restore) */
-  const importEmails = async (newEmails) => {
-    setEmails(newEmails)
-    await patchUserData(uid, { emails: newEmails })
+    await fire(store.replaceEmails(uid, rows), 'Import')
+    return { added: rows.length, skipped: 0 }
   }
 
-  /** Mark an email as "currently using" */
-  const useEmail = async (emailId) => {
-    setCurrentUsing(emailId)
-    await patchUserData(uid, { currentUsing: emailId })
-  }
-
-  /** Clear "currently using" without updating the email's timestamp */
-  const clearCurrentUsing = async () => {
-    setCurrentUsing(null)
-    await patchUserData(uid, { currentUsing: null })
-  }
-
-  /**
-   * Confirm usage: update the email's timestamp AND clear currentUsing atomically.
-   * This is the "Done" button action.
-   */
-  const confirmUse = async (emailId, timestamp) => {
-    const updatedEmails = emails.map(e =>
-      e.id === emailId
-        ? { ...e, timestamp, updatedAt: new Date().toISOString() }
-        : e
-    )
-    setEmails(updatedEmails)
-    setCurrentUsing(null)
-    await patchUserData(uid, { emails: updatedEmails, currentUsing: null })
-  }
-
-  /** Edit a single email's timestamp (inline edit) */
-  const editEmail = async (emailId, timestamp) => {
-    const updatedEmails = emails.map(e =>
-      e.id === emailId
-        ? { ...e, timestamp, updatedAt: new Date().toISOString() }
-        : e
-    )
-    setEmails(updatedEmails)
-    await patchUserData(uid, { emails: updatedEmails })
-  }
-
-  /** Delete a single email from the queue */
-  const deleteEmail = async (emailId) => {
-    const updatedEmails  = emails.filter(e => e.id !== emailId)
-    const newCurrentUsing = currentUsing === emailId ? null : currentUsing
-    setEmails(updatedEmails)
-    setCurrentUsing(newCurrentUsing)
-    await patchUserData(uid, { emails: updatedEmails, currentUsing: newCurrentUsing })
-  }
-
-  /** Clear entire queue */
-  const clearAll = async () => {
-    setEmails([])
-    setCurrentUsing(null)
-    await patchUserData(uid, { emails: [], currentUsing: null })
-  }
-
-  /** Force-fetch latest data from Firestore (Sync Now button) */
-  const syncNow = async () => {
-    const data = await fetchUserData(uid)
-    if (data) {
-      setEmails(data.emails        ?? [])
-      setCurrentUsing(data.currentUsing ?? null)
-    }
-  }
+  const clearAll = () => fire(store.clearAllEmails(uid), 'Clear all')
+  const syncNow  = () => store.syncWithServer(uid)
 
   return {
     emails,
-    currentUsing,
-    loading,
-    // actions
-    importEmails,
+    events,
+    currentUsing:   state.currentUsing,
+    currentUsingAt: state.currentUsingAt,
+    loading:        !(loaded.emails && loaded.state),
+    sync,
     useEmail,
     clearCurrentUsing,
     confirmUse,
-    editEmail,
+    setCooldown,
+    renameEmail,
     deleteEmail,
+    addEmails,
+    importEmails,
     clearAll,
     syncNow,
   }

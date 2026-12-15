@@ -41,7 +41,9 @@ It is designed to be **fast, minimal, and distraction-free** — installed as a 
 
 ### "Currently Using" Workflow
 - Tap **Use** on any live email to flag it as "currently in use" — synced instantly to all devices
-- Enter the platform's cooldown timestamp when done — one keystroke (`Enter`) confirms and resets the email's timer
+- Enter the platform's cooldown when done — `2h 30m`, `10:35 PM` or `3/17/2026, 10:35 PM` all work, with a live preview before you confirm (`Enter`)
+- A **Suggested** pick (highest-priority group, longest-rested email) on the Ready panel
+- A toast when an email comes off cooldown, plus a **live forecast** and **recent activity** log on the Dashboard
 
 ### Inline Editing
 - Edit any email's cooldown timestamp directly in the queue row without leaving the page
@@ -63,7 +65,7 @@ It is designed to be **fast, minimal, and distraction-free** — installed as a 
 ### Authentication & Security
 - Email / password sign-up and sign-in via Firebase Auth
 - **Email verification gate** — unverified accounts see a verification wall and cannot access the app
-- Data is scoped per user (`users/{uid}/cooldown/data`) — no cross-user data leakage
+- Data is scoped per user (`users/{uid}/…`) — no cross-user data leakage
 - Sign out cleans up the Firestore listener and in-memory cache
 
 ### Account Management
@@ -116,13 +118,16 @@ Email-Queue-Tracker-App/
 │   ├── App.jsx                 # Auth gate, routing shell, layout (Header, BottomNav)
 │   ├── index.css               # Global Tailwind imports + custom CSS
 │   ├── assets/                 # Static assets (images, fonts)
+│   ├── context/
+│   │   └── toast.jsx           # Toast notifications (errors, undo, unlock alerts)
 │   ├── hooks/
-│   │   └── useAppData.js       # Core data hook — Firestore listener + all action functions
+│   │   └── useAppData.js       # Core data hook — Firestore listeners + all action functions
 │   ├── lib/
 │   │   ├── firebase.js         # Firebase app init (Auth + Firestore with persistence)
 │   │   ├── auth.js             # Pure Firebase Auth functions (signIn, signUp, signOut, delete)
-│   │   ├── db.js               # Firestore data layer (fetch, patch, listen, delete, cache)
-│   │   ├── helpers.js          # Time utilities, priority-group map, sorting, import parsers
+│   │   ├── db.js               # Firestore data layer (listeners, per-email writes, v1→v2 migration)
+│   │   ├── time.js             # Browser-independent time parsing + formatting (tested)
+│   │   ├── helpers.js          # Priority groups, sorting, next-email pick, import/export (tested)
 │   │   └── utils.js            # Tailwind class merge utility (cn)
 │   ├── modules/
 │   │   ├── login.jsx           # LoginScreen + VerificationWall components
@@ -131,7 +136,9 @@ Email-Queue-Tracker-App/
 │   │   ├── ready.jsx           # Quick-access "Ready to Use" + "Next Unlocking" panels
 │   │   └── settings.jsx        # Import, Export, Backup, Sync, Sign Out, Delete Account
 │   └── components/
-│       └── ui/                 # Shared UI primitives (Radix-based button, etc.)
+│       ├── CurrentlyUsingBar.jsx  # "Currently Using" bar (Dashboard + Queue)
+│       ├── ImportPanel.jsx        # Paste / JSON import, append or replace
+│       └── ui/                    # Shared UI primitives (Radix-based button, etc.)
 ├── index.html                  # HTML shell with PWA meta tags
 ├── vite.config.js              # Vite + Tailwind + PWA plugin configuration
 ├── .env.example                # Environment variable template
@@ -218,53 +225,48 @@ Create a `.env` file at the project root with the following variables. All value
 
 ## 🧠 How It Works
 
-### Data Model
+### Data Model (schema v2)
 
-All user data lives in a single Firestore document at:
+Each email is its own Firestore document, so two devices editing different rows never overwrite each other:
 
 ```
-users/{uid}/cooldown/data
+users/{uid}/emails/{emailId}    one document per email
+users/{uid}/cooldown/data       { currentUsing, currentUsingAt, schemaVersion: 2 }
+users/{uid}/events/{eventId}    activity log — one entry each time you press Done
 ```
 
 ```json
 {
-  "emails": [
-    {
-      "id": "uuid",
-      "email": "user@example.com",
-      "timestamp": "3/17/2026, 10:35:57 PM",
-      "order": 0,
-      "group": 1,
-      "createdAt": "ISO string",
-      "updatedAt": "ISO string"
-    }
-  ],
-  "currentUsing": "uuid-or-null",
-  "updatedAt": "Firestore ServerTimestamp"
+  "email": "user@example.com",
+  "cooldownUntil": 1773734157000,
+  "order": 0,
+  "group": 1,
+  "useCount": 3,
+  "lastUsedAt": 1773700000000,
+  "createdAt": 1773600000000,
+  "updatedAt": 1773700000000
 }
 ```
 
-A timestamp value of `"LIVE"` (or any unparseable/past date) means the email is immediately available.
+`cooldownUntil` is epoch milliseconds; `null` means LIVE. Times are parsed by `src/lib/time.js`, never by `new Date(string)` (Safari can't parse `"3/12/2026, 1:28 PM"`). Rows whose imported time couldn't be read keep it in `invalidRaw` and show **FIX TIME** in the queue.
+
+**Upgrading from v1:** accounts that still have the old single-document `emails` array are migrated automatically on first load, in a transaction that keeps each email's id (so two devices migrating at once can't duplicate rows). Old v1 JSON backups can still be imported.
 
 ### Real-time Sync Architecture
 
 ```
-Device A writes → patchUserData (optimistic local update + Firestore setDoc merge)
+Device A writes → Firestore applies it to A's listeners immediately (latency compensation)
                 ↓
          Firestore server
                 ↓
 Device B's onSnapshot fires → UI updates instantly
 ```
 
-The `listenToUserData` function applies two guards to prevent stale data:
-1. **`hasPendingWrites: true`** → skip (this is Device A's own write echoing back)
-2. **`fromCache: true` after first snapshot** → skip (stale IndexedDB mid-session)
-
-The first snapshot is always allowed through — even from cache — so mobile users see data instantly from IndexedDB before the network round-trip completes.
+The listeners *are* the optimistic state — there's no separate in-memory cache. Writes never block the UI (offline they stay queued in IndexedDB); if the server rejects one, Firestore rolls it back and a toast reports it. The header shows **Saving…** while writes are pending and **Offline** when data is served from cache.
 
 ### Countdown Timer
 
-A global `setInterval` in `App.jsx` fires every 1 000 ms and updates a `tick` value (set to `Date.now()`). All modules that display countdowns depend on `tick` via `useMemo`, ensuring every countdown re-renders in sync.
+A global `setInterval` in `App.jsx` fires every 1 000 ms and updates `now`. Every module receives the same `now`, so all countdowns stay in sync.
 
 ### Priority Groups
 
@@ -281,8 +283,9 @@ During a bulk import, emails are separated into groups using `——————
 ### Smart Sort Order
 
 The queue is sorted as follows:
-1. **LIVE emails first** — sorted by their `order` field (original import order)
-2. **Cooling-down emails next** — sorted ascending by unlock timestamp (soonest first)
+1. **LIVE emails first** — by priority group, then original import order
+2. **Emails needing a time fix** next
+3. **Cooling-down emails last** — soonest-unlocking first
 
 ---
 
@@ -291,11 +294,12 @@ The queue is sorted as follows:
 | Challenge | Solution |
 |---|---|
 | **Random sign-outs on mobile / PWA reinstall** | Used `initializeAuth` with an explicit `[indexedDBLocalPersistence, browserLocalPersistence]` chain instead of `getAuth`, so persistence is locked in before any observer fires |
-| **Stale Firestore cache overwriting live multi-device edits** | `onSnapshot` guard: after the first snapshot, `fromCache: true` snapshots are suppressed mid-session |
+| **Two devices overwriting each other's edits** | Schema v2 stores one document per email, so each action only writes the rows it changes |
+| **Safari failing to parse cooldown times** | All parsing goes through `time.js` (explicit formats, unit-tested) instead of `new Date(string)` |
 | **`SharedWorker` failure in mobile standalone PWA mode** | Firestore's `persistentMultipleTabManager` (requires `SharedWorker`) is wrapped in a `try/catch` that falls back to `persistentSingleTabManager` |
 | **Service worker caching Firebase auth tokens** | Workbox `runtimeCaching` rules set all `googleapis.com` and `firebase.googleapis.com` endpoints to `NetworkOnly` |
-| **Cross-device "Currently Using" state** | `currentUsing` is stored alongside `emails` in the same Firestore document and synced via the same `onSnapshot` listener — no second collection needed |
-| **Optimistic updates without Firestore delay** | `patchUserData` updates the in-memory `_cache` synchronously before the async `setDoc` call, and `useAppData` mirrors this with local `useState` updates |
+| **Cross-device "Currently Using" state** | `currentUsing` lives in `users/{uid}/cooldown/data`; pressing Done updates the email, clears `currentUsing` and logs an event in one atomic batch |
+| **Optimistic updates without Firestore delay** | Firestore latency compensation applies local writes to listeners instantly; failed writes are rolled back and reported in a toast |
 
 ---
 
@@ -307,7 +311,6 @@ The queue is sorted as follows:
 - [ ] **Team / Shared Queues** — Firestore security rules + invite system to share a queue across multiple users
 - [ ] **Drag-and-drop Reordering** — manually reorder email priority within a group
 - [ ] **Dark / Light Theme Toggle** — the app is currently dark-only
-- [ ] **Audit Log** — per-email timestamp history to track when each address was last used
 - [ ] **CSV Import** — accept `.csv` files in addition to the current plaintext paste and JSON backup formats
 
 ---
@@ -330,7 +333,7 @@ Contributions are welcome! Here's how to get started:
 
 1. **Fork** the repository
 2. **Create a feature branch**: `git checkout -b feature/your-feature-name`
-3. **Make your changes** and ensure the app builds cleanly: `npm run build`
+3. **Make your changes** and ensure tests pass and the app builds cleanly: `npm test && npm run build`
 4. **Lint your code**: `npm run lint`
 5. **Commit** with a clear message: `git commit -m "feat: add push notifications for unlocked emails"`
 6. **Open a Pull Request** describing your changes

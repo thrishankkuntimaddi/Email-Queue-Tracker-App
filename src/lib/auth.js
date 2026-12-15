@@ -6,6 +6,8 @@ import {
   deleteUser,
   onAuthStateChanged,
   reload,
+  reauthenticateWithCredential,
+  EmailAuthProvider,
 } from 'firebase/auth'
 import { auth } from './firebase.js'
 
@@ -34,6 +36,12 @@ export function signOut() {
 export function deleteAccount(user) {
   if (!auth) return Promise.reject(new Error('auth/not-configured'))
   return deleteUser(user)
+}
+
+/** Re-verify the password so sensitive operations (account deletion) succeed. */
+export function reauthenticate(user, password) {
+  if (!auth) return Promise.reject(new Error('auth/not-configured'))
+  return reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, password))
 }
 
 export function reloadUser(user) {

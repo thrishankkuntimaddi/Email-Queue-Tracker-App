@@ -1,8 +1,10 @@
-import { useState, useEffect } from 'react'
-import { LayoutDashboard, ListFilter, Zap, Settings } from 'lucide-react'
+import { useState, useEffect, useRef } from 'react'
+import { LayoutDashboard, ListFilter, Zap, Settings, CloudOff, CloudUpload } from 'lucide-react'
 
 import { onAuthChange }        from './lib/auth.js'
 import { useAppData }          from './hooks/useAppData.js'
+import { useToast }            from './context/toast.jsx'
+import { emailStatus }         from './lib/time.js'
 
 import { LoginScreen, VerificationWall } from './modules/login.jsx'
 import DashboardModule                   from './modules/dashboard.jsx'
@@ -59,7 +61,7 @@ function BottomNav({ activeTab, onTabChange }) {
 
 // ── Header — minimal: just branding ───────────────────────────────────────────
 // All action buttons (Import, Export, Backup, Clear All, Sign Out) live in Settings.
-function Header() {
+function Header({ sync }) {
   return (
     <header className="sticky top-0 z-40 bg-zinc-950/95 backdrop-blur-md border-b border-zinc-800">
       {/* Accent gradient bar */}
@@ -68,35 +70,76 @@ function Header() {
         <h1 className="text-base font-bold bg-gradient-to-r from-indigo-400 to-violet-400 bg-clip-text text-transparent leading-tight">
           Email Cooldown
         </h1>
-        <p className="text-[10px] text-zinc-700 mt-0.5">Real-time · all devices</p>
+        <p className="text-[10px] text-zinc-700 mt-0.5 flex items-center gap-1">
+          {sync?.pending
+            ? <><CloudUpload className="w-3 h-3 text-violet-400" /> <span className="text-violet-400">Saving…</span></>
+            : sync?.fromCache
+              ? <><CloudOff className="w-3 h-3" /> Offline · changes sync when you reconnect</>
+              : 'Real-time · all devices'}
+        </p>
       </div>
     </header>
   )
 }
 
+// ── Hooks ─────────────────────────────────────────────────────────────────────
+function useMediaQuery(query) {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches)
+  useEffect(() => {
+    const mq = window.matchMedia(query)
+    const onChange = () => setMatches(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [query])
+  return matches
+}
+
+/** Toast once when an email comes off cooldown while the app is open. */
+function useUnlockAlerts(emails, now) {
+  const toast = useToast()
+  const prev = useRef(null)
+  useEffect(() => {
+    const next = {}
+    const unlocked = []
+    for (const e of emails) {
+      const status = emailStatus(e, now)
+      next[e.id] = status
+      if (prev.current && prev.current[e.id] === 'cooldown' && status === 'live') unlocked.push(e)
+    }
+    prev.current = next
+    if (unlocked.length === 1) toast.alert(`${unlocked[0].email} is LIVE again`)
+    else if (unlocked.length > 1) toast.alert(`${unlocked.length} emails are LIVE again`)
+  }, [emails, now, toast])
+}
+
 // ── MainApp (authenticated + verified) ────────────────────────────────────────
 function MainApp({ user }) {
-  const appData     = useAppData(user.uid)
-  const [activeTab, setActiveTab] = useState('dashboard')
-  const [showImport,setShowImport] = useState(false)
-  const [tick,      setTick]      = useState(0)
+  const appData   = useAppData(user.uid)
+  const isDesktop = useMediaQuery('(min-width: 768px)')
+  const [activeTab,  setActiveTab]  = useState('dashboard')
+  const [showImport, setShowImport] = useState(false)
+  const [now,        setNow]        = useState(() => Date.now())
 
   // 1-second countdown ticker
   useEffect(() => {
-    const id = setInterval(() => setTick(Date.now()), 1000)
+    const id = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(id)
   }, [])
+
+  useUnlockAlerts(appData.emails, now)
 
   if (appData.loading) return <LoadingSpinner />
 
   // ── Shared props for all modules ───────────────────────────────────────────
   const shared = {
     emails:            appData.emails,
+    events:            appData.events,
     currentUsing:      appData.currentUsing,
-    tick,
-    useEmail:          appData.useEmail,
+    sync:              appData.sync,
+    now,
+    selectEmail:       appData.useEmail,
     confirmUse:        appData.confirmUse,
-    editEmail:         appData.editEmail,
+    setCooldown:       appData.setCooldown,
     deleteEmail:       appData.deleteEmail,
     clearCurrentUsing: appData.clearCurrentUsing,
     importEmails:      appData.importEmails,
@@ -110,45 +153,30 @@ function MainApp({ user }) {
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
 
-      <Header />
+      <Header sync={appData.sync} />
 
-      {/* ── DESKTOP LAYOUT (md+) ────────────────────────────────────────── */}
-      <div className="hidden md:block max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-5">
-        <DashboardModule {...shared} />
-        <ReadyModule {...shared} />
-        <QueueModule {...shared} />
-        {/* Settings at bottom of desktop layout */}
-        <div className="border-t border-zinc-800 pt-5">
-          <SettingsModule {...shared} />
-        </div>
-      </div>
-
-      {/* ── MOBILE LAYOUT (< md) ────────────────────────────────────────── */}
-      <div className="md:hidden pb-24">
-        {activeTab === 'dashboard' && (
-          <div className="px-4 pt-4 space-y-4">
-            <DashboardModule {...shared} />
-          </div>
-        )}
-        {activeTab === 'queue' && (
-          <div className="px-4 pt-4">
-            <QueueModule {...shared} />
-          </div>
-        )}
-        {activeTab === 'ready' && (
-          <div className="px-4 pt-4">
-            <ReadyModule {...shared} />
-          </div>
-        )}
-        {activeTab === 'settings' && (
-          <div className="pt-4">
+      {isDesktop ? (
+        /* ── DESKTOP LAYOUT (md+) ─────────────────────────────────────────── */
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-5">
+          <DashboardModule {...shared} />
+          <ReadyModule {...shared} />
+          <QueueModule {...shared} />
+          <div className="border-t border-zinc-800 pt-5">
             <SettingsModule {...shared} />
           </div>
-        )}
-      </div>
-
-      {/* ── Mobile bottom navigation ─────────────────────────────────────── */}
-      <BottomNav activeTab={activeTab} onTabChange={setActiveTab} />
+        </div>
+      ) : (
+        /* ── MOBILE LAYOUT (< md) ─────────────────────────────────────────── */
+        <>
+          <div className="pb-24">
+            {activeTab === 'dashboard' && <div className="px-4 pt-4 space-y-4"><DashboardModule {...shared} /></div>}
+            {activeTab === 'queue'     && <div className="px-4 pt-4"><QueueModule {...shared} /></div>}
+            {activeTab === 'ready'     && <div className="px-4 pt-4"><ReadyModule {...shared} /></div>}
+            {activeTab === 'settings'  && <div className="pt-4"><SettingsModule {...shared} /></div>}
+          </div>
+          <BottomNav activeTab={activeTab} onTabChange={setActiveTab} />
+        </>
+      )}
     </div>
   )
 }

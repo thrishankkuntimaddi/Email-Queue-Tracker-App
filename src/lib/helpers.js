@@ -1,55 +1,31 @@
-// ── Date / time helpers ────────────────────────────────────────────────────────
+import { parseTimeInput, emailStatus, formatDateTime } from './time.js'
 
-export function safeParseDate(value) {
-  if (!value) return null
-  const d = new Date(value)
-  return Number.isNaN(d.getTime()) ? null : d
-}
+// ── Email row shape (v2) ──────────────────────────────────────────────────────
+//   {
+//     id:            string
+//     email:         string
+//     cooldownUntil: number | null    epoch ms; null = LIVE
+//     invalidRaw?:   string           unparseable legacy/imported time (needs fixing)
+//     order:         number
+//     group:         number
+//     useCount:      number
+//     lastUsedAt:    number | null
+//     createdAt:     number
+//     updatedAt:     number
+//   }
 
-export function formatDisplay(value) {
-  const d = safeParseDate(value)
-  if (!d) return value
-  return d.toLocaleString('en-US', {
-    month: 'numeric', day: 'numeric', year: 'numeric',
-    hour: 'numeric', minute: '2-digit', second: '2-digit',
-  })
-}
-
-export function getRemaining(timestamp) {
-  if (!timestamp || timestamp === 'LIVE') return ''
-  const d = safeParseDate(timestamp)
-  if (!d) return ''
-  const diff = d.getTime() - Date.now()
-  if (diff <= 0) return 'READY'
-  const total = Math.floor(diff / 1000)
-  const days = Math.floor(total / 86400)
-  const h    = Math.floor((total % 86400) / 3600)
-  const m    = Math.floor((total % 3600) / 60)
-  const s    = total % 60
-  // Show days when more than 24h remain — skip seconds for readability
-  if (days > 0) return `${days}d ${h}h ${m}m`
-  return `${h}h ${m}m ${s}s`
-}
-
-export function isLive(timestamp) {
-  if (!timestamp || timestamp === 'LIVE') return true
-  const d = safeParseDate(timestamp)
-  if (!d) return true
-  return Date.now() >= d.getTime()
-}
-
+// ── Clipboard ─────────────────────────────────────────────────────────────────
 export async function safeCopyToClipboard(text) {
   try {
     if (navigator?.clipboard?.writeText) {
       await navigator.clipboard.writeText(text)
       return true
     }
-  } catch (_) {}
-  window.prompt('Copy the text below:', text)
+  } catch { /* fall through */ }
   return false
 }
 
-// ── Priority group map ─────────────────────────────────────────────────────────
+// ── Priority groups ───────────────────────────────────────────────────────────
 // Groups are assigned during bulk import via separator lines (——————).
 // group 1-2 = High Priority, 3-4 = Secondary, 5-6 = System, 7 = Testing, 8+ = Backup
 
@@ -63,89 +39,158 @@ const GROUP_MAP = {
   5: { label: 'System',        tw: 'bg-violet-950/70 text-violet-400 border border-violet-900/60' },
   6: { label: 'System',        tw: 'bg-violet-950/70 text-violet-400 border border-violet-900/60' },
   7: { label: 'Testing',       tw: 'bg-blue-950/70 text-blue-400 border border-blue-900/60' },
-  8: BACKUP,
 }
 
-export function getPriorityGroup(position, group) {
-  if (group !== undefined) return GROUP_MAP[group] ?? BACKUP
-  if (position <= 4)  return GROUP_MAP[1]
-  if (position <= 8)  return GROUP_MAP[3]
-  if (position <= 11) return GROUP_MAP[5]
-  if (position <= 21) return GROUP_MAP[7]
-  return BACKUP
+export function getPriorityGroup(group) {
+  return GROUP_MAP[group] ?? BACKUP
 }
 
-// ── Sorting & enrichment ───────────────────────────────────────────────────────
+// ── Sorting & enrichment ──────────────────────────────────────────────────────
 
-export function getEnrichedSorted(emails) {
-  const enriched = emails.map(r => ({ ...r, live: isLive(r.timestamp) }))
-  return [...enriched].sort((a, b) => {
-    if (a.live && !b.live) return -1
-    if (!a.live && b.live) return 1
-    if (a.live && b.live) return (a.order ?? 0) - (b.order ?? 0)
-    const ta = safeParseDate(a.timestamp)?.getTime() ?? Infinity
-    const tb = safeParseDate(b.timestamp)?.getTime() ?? Infinity
-    return ta - tb
-  })
+const STATUS_RANK = { live: 0, invalid: 1, cooldown: 2 }
+
+/** Adds `status` and sorts: live (by group, order) → invalid → cooldown (soonest first). */
+export function getEnrichedSorted(emails, now = Date.now()) {
+  return emails
+    .map(r => ({ ...r, status: emailStatus(r, now) }))
+    .sort((a, b) => {
+      const ra = STATUS_RANK[a.status], rb = STATUS_RANK[b.status]
+      if (ra !== rb) return ra - rb
+      if (a.status === 'cooldown') return a.cooldownUntil - b.cooldownUntil
+      return (a.group ?? 99) - (b.group ?? 99) || (a.order ?? 0) - (b.order ?? 0)
+    })
 }
 
-// ── Import parsers ─────────────────────────────────────────────────────────────
+/**
+ * The informer's "use next" pick: among live emails, prefer the highest-priority
+ * group, then the one rested longest (least recently used), then queue order.
+ */
+export function pickNextEmail(emails, now = Date.now(), excludeId = null) {
+  const live = emails.filter(e => e.id !== excludeId && emailStatus(e, now) === 'live')
+  if (!live.length) return null
+  return [...live].sort((a, b) =>
+    (a.group ?? 99) - (b.group ?? 99) ||
+    (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0) ||
+    (a.order ?? 0) - (b.order ?? 0)
+  )[0]
+}
 
-export function parseBulkText(text) {
-  const lines = text
-    .split('\n')
-    .map(l => l.trim())
-    .filter(Boolean)
-    .filter(l => !/^emails?/i.test(l))
+/** How many emails will be live at each horizon (ms from now). */
+export function liveForecast(emails, now = Date.now(), horizons = [0, 3_600_000, 3 * 3_600_000, 6 * 3_600_000, 12 * 3_600_000, 24 * 3_600_000]) {
+  return horizons.map(h => ({
+    offset: h,
+    count: emails.filter(e => !e.invalidRaw && (e.cooldownUntil == null || e.cooldownUntil <= now + h)).length,
+  }))
+}
 
+// ── Import parsers ────────────────────────────────────────────────────────────
+
+function newRow({ email, time, order, group, now }) {
+  const parsed = parseTimeInput(time, now)
+  return {
+    id:            crypto.randomUUID(),
+    email,
+    cooldownUntil: parsed.ok ? parsed.until : null,
+    ...(parsed.ok ? {} : { invalidRaw: String(time) }),
+    order,
+    group,
+    useCount:      0,
+    lastUsedAt:    null,
+    createdAt:     now,
+    updatedAt:     now,
+  }
+}
+
+const EMAIL_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/
+
+/**
+ * Parse pasted text, one email per line:
+ *   01 - email@domain.com - 3/12/2026, 1:28 PM
+ *   email@domain.com - LIVE
+ *   email@domain.com
+ * Lines of 4+ dashes start a new priority group.
+ */
+export function parseBulkText(text, now = Date.now()) {
+  const lines = text.split('\n').map(l => l.trim()).filter(Boolean)
   const parsed = []
-  let currentGroup = 1
+  let group = 1
   let order = 0
 
-  lines.forEach(line => {
-    // Separator line: 4+ em-dashes / regular dashes → next group
-    if (/^[\u2013\u2014\-]{4,}/.test(line)) {
-      currentGroup++
-      return
-    }
-
-    let parts
-    if (line.includes(' - ')) {
-      parts = line.split(' - ').map(p => p.trim()).filter(Boolean)
-    } else {
-      parts = line.split('-').map(p => p.trim()).filter(Boolean)
-    }
-    if (parts.length < 2) return
-
-    const email = parts[1]
-    const tsRaw = parts.slice(2).join(' - ').trim() || 'LIVE'
-    const ts    = tsRaw.toUpperCase() === 'LIVE' ? 'LIVE' : tsRaw
-
-    parsed.push({
-      id:        crypto.randomUUID(),
-      email,
-      timestamp: ts,
-      order:     order++,
-      group:     currentGroup,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    })
-  })
-
+  for (const line of lines) {
+    if (/^[–—-]{4,}/.test(line)) { group++; continue }
+    const match = line.match(EMAIL_RE)
+    if (!match) continue // header or junk line
+    const email = match[0]
+    const rest  = line.slice(match.index + email.length).replace(/^\s*[-–—]\s*/, '').trim()
+    parsed.push(newRow({ email, time: rest || 'LIVE', order: order++, group, now }))
+  }
   return parsed
 }
 
-export function parseBackupJSON(data) {
-  if (!Array.isArray(data)) throw new Error('Not an array')
-  return data
-    .map((row, idx) => ({
-      id:        crypto.randomUUID(),
-      email:     String(row.email || ''),
-      timestamp: String(row.timestamp || 'LIVE'),
-      order:     row.order ?? idx,
-      group:     row.group,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    }))
-    .filter(r => r.email)
+/**
+ * Parse a JSON backup. Accepts the v2 format ({ version: 2, emails: [...] })
+ * and the legacy v1 format (a bare array with string `timestamp`).
+ */
+export function parseBackupJSON(data, now = Date.now()) {
+  const rows = Array.isArray(data) ? data : data?.emails
+  if (!Array.isArray(rows)) throw new Error('Backup file has no email list')
+
+  return rows
+    .map((row, idx) => {
+      const email = String(row?.email ?? '').trim()
+      if (!email) return null
+      const order = Number.isFinite(row.order) ? row.order : idx
+      const group = Number.isFinite(row.group) ? row.group : 1
+      if ('cooldownUntil' in row) {
+        return {
+          ...newRow({ email, time: 'LIVE', order, group, now }),
+          cooldownUntil: Number.isFinite(row.cooldownUntil) ? row.cooldownUntil : null,
+          ...(row.invalidRaw ? { invalidRaw: String(row.invalidRaw) } : {}),
+          useCount:   Number.isFinite(row.useCount) ? row.useCount : 0,
+          lastUsedAt: Number.isFinite(row.lastUsedAt) ? row.lastUsedAt : null,
+        }
+      }
+      return newRow({ email, time: row.timestamp ?? 'LIVE', order, group, now })
+    })
+    .filter(Boolean)
+}
+
+/** Convert a legacy v1 row (string timestamp, ISO dates) to v2, keeping its id. */
+export function migrateLegacyRow(row, idx, now = Date.now()) {
+  const v2 = newRow({
+    email: String(row.email ?? ''),
+    time:  row.timestamp ?? 'LIVE',
+    order: Number.isFinite(row.order) ? row.order : idx,
+    group: Number.isFinite(row.group) ? row.group : 1,
+    now,
+  })
+  return { ...v2, id: row.id || v2.id }
+}
+
+// ── Export formats ────────────────────────────────────────────────────────────
+
+export function toBackup(emails, currentUsing, now = Date.now()) {
+  return {
+    app:        'email-cooldown',
+    version:    2,
+    exportedAt: new Date(now).toISOString(),
+    currentUsing,
+    emails: emails.map(({ id, email, cooldownUntil, invalidRaw, order, group, useCount, lastUsedAt, createdAt }) => ({
+      id, email, cooldownUntil, ...(invalidRaw ? { invalidRaw } : {}),
+      order, group, useCount, lastUsedAt, createdAt,
+    })),
+  }
+}
+
+export function toPlainText(emails, now = Date.now()) {
+  const sorted = [...emails].sort((a, b) => (a.group ?? 99) - (b.group ?? 99) || (a.order ?? 0) - (b.order ?? 0))
+  const out = []
+  let lastGroup = sorted[0]?.group
+  sorted.forEach((r, i) => {
+    if (r.group !== lastGroup) { out.push('——————'); lastGroup = r.group }
+    const status = emailStatus(r, now)
+    const time = status === 'invalid' ? r.invalidRaw : status === 'live' ? 'LIVE' : formatDateTime(r.cooldownUntil)
+    out.push(`${String(i + 1).padStart(2, '0')} - ${r.email} - ${time}`)
+  })
+  return out.join('\n')
 }
