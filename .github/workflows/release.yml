@@ -59,11 +59,18 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
+        # Create via the API so the new draft's id comes back directly (a fresh
+        # draft isn't reliably visible in the release list straight away)
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-            --title "Email Cooldown $GITHUB_REF_NAME" \
-            --notes-file .github/release-notes.md
-          echo "id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .id")" >> "$GITHUB_OUTPUT"
+          ID=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="$GITHUB_REF_NAME" \
+            -f name="Email Cooldown $GITHUB_REF_NAME" \
+            -f body="$(cat .github/release-notes.md)" \
+            -F draft=true \
+            --jq .id)
+          if [ -z "$ID" ]; then echo "::error::Could not create the draft release"; exit 1; fi
+          echo "Draft release id: $ID"
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
 
   # ── 2. Desktop apps (Tauri) ─────────────────────────────────────────────────
   desktop:
@@ -110,6 +117,12 @@ jobs:
           workspaces: src-tauri -> target
 
       - run: npm ci
+
+      - name: Check a release is ready to receive the installers
+        if: startsWith(github.ref, 'refs/tags/') && needs.prepare.outputs.release_id == ''
+        run: |
+          echo "::error::No draft release id from the prepare job"
+          exit 1
 
       - uses: tauri-apps/tauri-action@action-v1.0.0
         env:
@@ -193,6 +206,18 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
+      - name: Check every installer is attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ASSETS=$(gh api "repos/$GITHUB_REPOSITORY/releases/${{ needs.prepare.outputs.release_id }}/assets" --paginate --jq '.[].name')
+          echo "$ASSETS"
+          MISSING=0
+          for pattern in '\.dmg$' '\.msi$' 'setup\.exe$' '\.AppImage$' '\.deb$' '\.rpm$' '\.apk$'; do
+            echo "$ASSETS" | grep -qE "$pattern" || { echo "::error::Missing installer matching $pattern"; MISSING=1; }
+          done
+          exit $MISSING
+
       - name: Publish draft
         env:
           GH_TOKEN: ${{ github.token }}
