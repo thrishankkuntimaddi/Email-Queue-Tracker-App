@@ -4,14 +4,28 @@ import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
 import { fileURLToPath } from 'node:url'
 
-export default defineConfig({
-  base: '/Email-Queue-Tracker-App/',   // GitHub Pages repo sub-path
+// Two build targets:
+//   web    (default)        → dist/         GitHub Pages PWA, served from /Email-Queue-Tracker-App/
+//   native (--mode native)  → dist-native/  bundled into the Tauri desktop and Capacitor
+//                                           Android apps: served from the app's root, and
+//                                           no service worker (files are already local)
+export default defineConfig(({ mode }) => {
+  const native = mode === 'native'
+  return {
+  base: native ? '/' : '/Email-Queue-Tracker-App/',
+
+  build: {
+    outDir: native ? 'dist-native' : 'dist',
+  },
+
+  // Tauri dev: keep the port fixed so src-tauri/tauri.conf.json can point at it
+  server: { port: 5173, strictPort: true },
 
   plugins: [
     react(),
     tailwindcss(),
 
-    VitePWA({
+    !native && VitePWA({
       // Auto-update the service worker — users always get the latest version
       registerType: 'autoUpdate',
       injectRegister: 'auto',
@@ -96,11 +110,12 @@ export default defineConfig({
         enabled: false,
       },
     }),
-  ],
+  ].filter(Boolean),
 
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
   },
+  }
 })

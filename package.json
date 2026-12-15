@@ -1,7 +1,7 @@
 {
   "name": "email-queue-tracker-app",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "homepage": "https://thrishankkuntimaddi.github.io/Email-Queue-Tracker-App",
   "scripts": {
@@ -11,9 +11,14 @@
     "preview": "vite preview",
     "predeploy": "npm run build",
     "deploy": "gh-pages -d dist",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:native": "vite build --mode native",
+    "android:sync": "npm run build:native && cap sync android",
+    "tauri": "tauri"
   },
   "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/core": "^9.2.0",
     "@radix-ui/react-slot": "^1.2.4",
     "@tailwindcss/vite": "^4.2.1",
     "class-variance-authority": "^0.7.1",
@@ -26,7 +31,9 @@
     "tailwindcss": "^4.2.1"
   },
   "devDependencies": {
+    "@capacitor/cli": "^9.2.0",
     "@eslint/js": "^9.39.1",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^5.1.1",

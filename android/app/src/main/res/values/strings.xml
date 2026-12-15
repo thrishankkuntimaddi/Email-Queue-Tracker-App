@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Email Cooldown</string>
+    <string name="title_activity_main">Email Cooldown</string>
+    <string name="package_name">io.github.thrishankkuntimaddi.emailcooldown</string>
+    <string name="custom_url_scheme">io.github.thrishankkuntimaddi.emailcooldown</string>
+</resources>

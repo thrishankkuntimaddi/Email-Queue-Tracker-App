@@ -1,0 +1,9 @@
+{
+  "appId": "io.github.thrishankkuntimaddi.emailcooldown",
+  "appName": "Email Cooldown",
+  "webDir": "dist-native",
+  "backgroundColor": "#09090b",
+  "android": {
+    "backgroundColor": "#09090b"
+  }
+}
