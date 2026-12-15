@@ -29,6 +29,19 @@ It is designed to be **fast, minimal, and distraction-free** — installed as a 
 
 > ⚠️ The live app requires a personal Firebase project. Create your own account via the Sign Up page to access all features.
 
+## 📥 Download the App
+
+Installable apps for **macOS, Windows, Linux and Android** are on the [**Releases page**](https://github.com/thrishankkuntimaddi/Email-Queue-Tracker-App/releases/latest). They use the same account and sync with the web version.
+
+| Platform | Download |
+|---|---|
+| macOS (Apple Silicon and Intel) | `.dmg` |
+| Windows | `-setup.exe` or `.msi` |
+| Linux | `.AppImage`, `.deb` or `.rpm` |
+| Android | `.apk` |
+
+The builds aren't code-signed by Apple or Microsoft yet, so each OS warns once on first launch. The [release notes](https://github.com/thrishankkuntimaddi/Email-Queue-Tracker-App/releases/latest) explain how to get past the warning on each platform. You can also install the web app straight from the browser (Install / Add to Home Screen).
+
 ---
 
 ## 🧩 Features
@@ -111,6 +124,8 @@ It is designed to be **fast, minimal, and distraction-free** — installed as a 
 | **Testing** | [Vitest 5](https://vitest.dev/) — unit tests for time parsing, sorting and import/export |
 | **UI Primitives** | `@radix-ui/react-slot`, `class-variance-authority`, `clsx`, `tailwind-merge` |
 | **Deployment** | GitHub Pages (via `gh-pages` + GitHub Actions) |
+| **Desktop app** | [Tauri 2](https://tauri.app/) — native window around the system web view (`src-tauri/`) |
+| **Android app** | [Capacitor 9](https://capacitorjs.com/) (`android/`) |
 | **CI/CD** | GitHub Actions on Node 24 — on every push to `main`: install, run tests, build with Firebase secrets, deploy `dist/` |
 
 ---
@@ -120,8 +135,10 @@ It is designed to be **fast, minimal, and distraction-free** — installed as a 
 ```
 Email-Queue-Tracker-App/
 ├── .github/
+│   ├── release-notes.md        # Body of each GitHub Release
 │   └── workflows/
-│       └── deploy.yml          # CI/CD: test, build & deploy to GitHub Pages
+│       ├── deploy.yml          # CI/CD: test, build & deploy to GitHub Pages
+│       └── release.yml         # On a v* tag: build installers, publish a GitHub Release
 ├── public/
 │   ├── email-icon.svg          # App favicon (SVG)
 │   ├── pwa-192.png             # PWA icon (192×192)
@@ -155,6 +172,9 @@ Email-Queue-Tracker-App/
 │       ├── CurrentlyUsingBar.jsx  # "Currently Using" bar (Dashboard + Queue)
 │       ├── ImportPanel.jsx        # Paste / JSON import, append or replace
 │       └── ui/                    # Shared UI primitives (button, badge, …; cva variants in variants.js)
+├── src-tauri/                  # Desktop app (Tauri): Rust entry point, config, icons
+├── android/                    # Android app (Capacitor) project
+├── capacitor.config.json       # Capacitor app id, web dir, system-bar style
 ├── index.html                  # HTML shell with PWA meta tags
 ├── vite.config.js              # Vite + Tailwind + PWA plugin configuration (also used by Vitest)
 ├── eslint.config.js            # ESLint flat config
@@ -168,7 +188,9 @@ Email-Queue-Tracker-App/
 
 ### Prerequisites
 
-- **Node.js** 22.12+ or 24+ (CI uses Node 24) and **npm** ≥ 10
+- **Node.js** 24+ and **npm** ≥ 10
+- *Desktop app only:* [Rust](https://rustup.rs/) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your OS
+- *Android app only:* JDK 21 and the Android SDK (platform 37)
 - A [Firebase](https://console.firebase.google.com/) project with **Authentication** (Email/Password) and **Firestore** enabled, plus the [security rules](#-firestore-security-rules) below
 
 ---
@@ -226,6 +248,20 @@ The production bundle is output to `dist/`.
 ```bash
 npm run preview
 ```
+
+### 8. Desktop and Android Apps (optional)
+
+Both apps bundle a **native build** of the frontend (`npm run build:native` → `dist-native/`, served from the app's root, no service worker). Vite reads Firebase config from `.env` or `.env.native.local`.
+
+```bash
+npm run tauri dev                 # desktop app with hot reload
+npm run tauri build               # desktop installer for this OS → src-tauri/target/release/bundle/
+
+npm run android:sync              # build + copy into android/
+cd android && ./gradlew assembleRelease   # APK → android/app/build/outputs/apk/release/
+```
+
+A signed Android build needs `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` in the environment. Without them, Gradle produces an unsigned APK.
 
 ---
 
@@ -410,6 +446,21 @@ Contributions are welcome! Here's how to get started:
 - Keep `time.js` and `helpers.js` pure (pass `now` in) so they stay testable
 - Maintain the `VITE_*` environment variable naming convention for any new Firebase feature flags
 - Test on both desktop and mobile viewport sizes before submitting
+
+---
+
+## 🚀 Releases
+
+Installers are built by `.github/workflows/release.yml`. To publish a new version:
+
+1. Bump `"version"` in `package.json` (the desktop and Android apps read it from there).
+2. Commit, then tag and push: `git tag v1.2.0 && git push origin v1.2.0`
+
+The workflow runs the tests, creates a draft release, builds the macOS, Windows, Linux and Android installers in parallel, attaches them, and then publishes the release. It refuses to run if the tag doesn't match `package.json`. **Actions → Release installable apps → Run workflow** builds the same files as workflow artifacts without making a release.
+
+**Repository secrets used:** the `VITE_FIREBASE_*` values, plus `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` for signing the APK.
+
+> ⚠️ **Keep the Android keystore safe.** Android only installs an update over an existing install if both are signed with the same key. If the keystore is lost, users must uninstall and reinstall to get new versions. Keep an offline backup of the keystore file and its passwords.
 
 ---
 

@@ -6,7 +6,7 @@ Track which email accounts are ready to use and when the rest unlock, synced in 
 |---|---|
 | **macOS** (Apple Silicon and Intel) | `Email.Cooldown_<version>_universal.dmg` |
 | **Windows** | `Email.Cooldown_<version>_x64-setup.exe` (or the `.msi`) |
-| **Linux** | `.AppImage` (any distribution) or `.deb` (Debian/Ubuntu) |
+| **Linux** | `.AppImage` (any distribution), `.deb` (Debian/Ubuntu) or `.rpm` (Fedora/openSUSE) |
 | **Android** | `Email-Cooldown_<version>_android.apk` |
 
 Prefer the browser? The web app is at https://thrishankkuntimaddi.github.io/Email-Queue-Tracker-App and can be installed from there too.
